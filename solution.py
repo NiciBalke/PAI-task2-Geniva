@@ -114,7 +114,7 @@ class SWAInferenceHandler(object):
         # TODO(2): change inference_mode to InferenceMode.SWAG_FULL
         inference_mode: InferenceMode = InferenceMode.SWAG_DIAGONAL,
         # TODO(2): optionally add/tweak hyperparameters
-        swag_training_epochs: int = 50,
+        swag_training_epochs: int = 5,
         swag_lr: float = 0.045,
         swag_update_interval: int = 1,
         max_rank_deviation_matrix: int = 15,
@@ -155,6 +155,7 @@ class SWAInferenceHandler(object):
         self.swag_mean = self._create_weight_copy()
         self.swag_sq_mean = self._create_weight_copy()
         self.snapshot_count = 0
+        self.snapshot_weight = 0.1
         
         
         # Full SWAG
@@ -178,9 +179,8 @@ class SWAInferenceHandler(object):
         for name, param in copied_params.items():
             # TODO(1): update SWAG-diagonal attributes for weight `name` using `copied_params` and `param`
             
-            self.swag_mean[name] += 1/self.snapshot_count * (param - self.swag_mean[name])
-            self.swag_sq_mean[name] += 1/self.snapshot_count * (param ** 2 - self.swag_sq_mean[name])
-            
+            self.swag_mean[name] += (param - self.swag_mean[name]) / self.snapshot_count
+            self.swag_sq_mean[name] += (param ** 2 - self.swag_sq_mean[name]) / self.snapshot_count
             #raise NotImplementedError("Update SWAG-diagonal statistics")
 
         # Full SWAG
@@ -219,6 +219,7 @@ class SWAInferenceHandler(object):
             steps_per_epoch=len(loader),
         )
         
+        ## cyclical-lr scheduler
         lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
             T_max=self.swag_training_epochs,
@@ -294,7 +295,9 @@ class SWAInferenceHandler(object):
 
         sampled_params = {}
         for name, mu in self.swag_mean.items():
-            sigma = torch.sqrt(self.swag_sq_mean[name] - mu ** 2)
+            var = self.swag_sq_mean[name] - mu ** 2
+            var = torch.clamp(var, min=1e-8)
+            sigma = torch.sqrt(var)
             eps = torch.randn_like(mu)
             sampled_params[name] = mu + sigma * eps  # diagonal SWAG
             
@@ -304,7 +307,19 @@ class SWAInferenceHandler(object):
          
         return sampled_params
     
-    
+    def callibrate_temperature(probs, labels):
+        logits = torch.log(probs + 1e-8)
+        T = torch.nn.Parameter(torch.ones(1, requires_grad=True))
+        optimizer = torch.optim.LBFGS([T], lr=0.01, max_iter=50)
+        
+        def nll_loss():
+            scaled_logits = logits / T
+            loss = torch.nn.functional.cross_entropy(scaled_logits, labels)
+            loss.backward()
+            return loss
+
+        optimizer.step(nll_loss)
+        return T.item()
 
     def predict_probabilities_swag(self, loader: torch.utils.data.DataLoader) -> torch.Tensor:
         """
@@ -335,6 +350,7 @@ class SWAInferenceHandler(object):
             all_probs = []
             for batch_images, *_  in loader:  # ignore labels
                 logits = self.network(batch_images)
+                
                 probs = torch.nn.functional.softmax(logits, dim=-1)
                 all_probs.append(probs)
             
