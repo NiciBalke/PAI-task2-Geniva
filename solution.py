@@ -31,14 +31,13 @@ Note that MAP inference can take a long time.
 
 
 def main():
-    raise RuntimeError(
-        "This main() method is for illustrative purposes only"
-        " and will NEVER be called when running your solution to generate your submission file!\n"
-        "The checker always directly interacts with your SWAInferenceHandler class and run_evaluation method.\n"
-        "You can remove this exception for local testing, but be aware that any changes to the main() method"
-        " are ignored when generating your submission file."
-    )
-
+    #raise RuntimeError()
+    "This main() method is for illustrative purposes only"
+    " and will NEVER be called when running your solution to generate your submission file!\n"
+    "The checker always directly interacts with your SWAInferenceHandler class and run_evaluation method.\n"
+    "You can remove this exception for local testing, but be aware that any changes to the main() method"
+    " are ignored when generating your submission file."
+    
     data_location = pathlib.Path.cwd()
     model_location = pathlib.Path.cwd()
     output_location = pathlib.Path.cwd()
@@ -65,7 +64,7 @@ def main():
     # Build and run the actual solution
     training_loader = torch.utils.data.DataLoader(
         training_dataset,
-        batch_size=16,
+        batch_size=32,
         shuffle=True,
         num_workers=0,
     )
@@ -113,9 +112,9 @@ class SWAInferenceHandler(object):
         model_dir: pathlib.Path,
         # TODO(1): change inference_mode to InferenceMode.SWAG_DIAGONAL
         # TODO(2): change inference_mode to InferenceMode.SWAG_FULL
-        inference_mode: InferenceMode = InferenceMode.MAP,
+        inference_mode: InferenceMode = InferenceMode.SWAG_DIAGONAL,
         # TODO(2): optionally add/tweak hyperparameters
-        swag_training_epochs: int = 30,
+        swag_training_epochs: int = 50,
         swag_lr: float = 0.045,
         swag_update_interval: int = 1,
         max_rank_deviation_matrix: int = 15,
@@ -133,7 +132,7 @@ class SWAInferenceHandler(object):
         """
 
         self.model_dir = model_dir
-        self.inference_mode = inference_mode
+        self.inference_mode = InferenceMode.SWAG_DIAGONAL
         self.swag_training_epochs = swag_training_epochs
         self.swag_lr = swag_lr
         self.swag_update_interval = swag_update_interval
@@ -153,7 +152,11 @@ class SWAInferenceHandler(object):
         #  as a dictionary that maps from weight name to values.
         #  Hint: you never need to consider the full vector of weights,
         #  but can always act on per-layer weights (in the format that _create_weight_copy() returns)
-
+        self.swag_mean = self._create_weight_copy()
+        self.swag_sq_mean = self._create_weight_copy()
+        self.snapshot_count = 0
+        
+        
         # Full SWAG
         # TODO(2): create attributes for SWAG-full
         #  Hint: check collections.deque
@@ -169,11 +172,16 @@ class SWAInferenceHandler(object):
 
         # Create a copy of the current network weights
         copied_params = {name: param.detach() for name, param in self.network.named_parameters()}
+        self.snapshot_count+=1
 
         # SWAG-diagonal
         for name, param in copied_params.items():
             # TODO(1): update SWAG-diagonal attributes for weight `name` using `copied_params` and `param`
-            raise NotImplementedError("Update SWAG-diagonal statistics")
+            
+            self.swag_mean[name] += 1/self.snapshot_count * (param - self.swag_mean[name])
+            self.swag_sq_mean[name] += 1/self.snapshot_count * (param ** 2 - self.swag_sq_mean[name])
+            
+            #raise NotImplementedError("Update SWAG-diagonal statistics")
 
         # Full SWAG
         if self.inference_mode == InferenceMode.SWAG_FULL:
@@ -190,6 +198,7 @@ class SWAInferenceHandler(object):
         # We use SGD with momentum and weight decay to perform SWA.
         # See the paper on how weight decay corresponds to a type of prior.
         # Feel free to play around with optimization hyperparameters.
+        
         optimizer = torch.optim.SGD(
             self.network.parameters(),
             lr=self.swag_lr,
@@ -197,6 +206,8 @@ class SWAInferenceHandler(object):
             nesterov=False,
             weight_decay=1e-4,
         )
+        
+        
         loss_fn = torch.nn.CrossEntropyLoss(
             reduction="mean",
         )
@@ -207,9 +218,20 @@ class SWAInferenceHandler(object):
             epochs=self.swag_training_epochs,
             steps_per_epoch=len(loader),
         )
+        
+        lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=self.swag_training_epochs,
+        )
 
         # TODO(1): Perform initialization for SWAG fitting
-        raise NotImplementedError("Initialize SWAG fitting")
+        #unclear whats wanted here###################################################
+        
+        self.network.train()
+        self.snapshot_count = 0
+        
+        #############################################################################
+        #raise NotImplementedError("Initialize SWAG fitting")
 
         self.network.train()
         with tqdm.trange(self.swag_training_epochs, desc="Running gradient descent for SWA") as pbar:
@@ -239,9 +261,11 @@ class SWAInferenceHandler(object):
                     progress_dict["avg. epoch loss"] = avg_loss
                     progress_dict["avg. epoch accuracy"] = avg_accuracy
                     pbar.set_postfix(progress_dict)
-
+                    
+                    if(epoch % self.swag_update_interval == 0 and epoch >= self.swag_training_epochs/2): # TODO(3) only sample at the end
+                        self.update_swag_statistics()
                 # TODO(1): Implement periodic SWAG updates using the attributes defined in __init__
-                raise NotImplementedError("Periodically update SWAG statistics")
+                #raise NotImplementedError("Periodically update SWAG statistics")
 
     def run_calibration(self, validation_data: torch.utils.data.Dataset) -> None:
         """
@@ -255,7 +279,7 @@ class SWAInferenceHandler(object):
             return
 
         # TODO(1): pick a prediction threshold, either constant or adaptive.
-        self._calibration_threshold = 2.0 / 3.0
+        self._calibration_threshold = 0.8
 
         # TODO(2): perform additional calibration if desired.
         #  Feel free to remove or change the prediction threshold.
@@ -264,6 +288,23 @@ class SWAInferenceHandler(object):
         assert val_labels.size() == (140,)
         assert val_snow_labels.size() == (140,)
         assert val_cloud_labels.size() == (140,)
+        
+        
+    def sample_swag_parameters(self) -> dict:
+
+        sampled_params = {}
+        for name, mu in self.swag_mean.items():
+            sigma = torch.sqrt(self.swag_sq_mean[name] - mu ** 2)
+            eps = torch.randn_like(mu)
+            sampled_params[name] = mu + sigma * eps  # diagonal SWAG
+            
+        # Todo: full swag
+        if(self.inference_mode == InferenceMode.SWAG_FULL):
+             raise NotImplementedError("sampling for full swag not yet implemented")
+         
+        return sampled_params
+    
+    
 
     def predict_probabilities_swag(self, loader: torch.utils.data.DataLoader) -> torch.Tensor:
         """
@@ -283,12 +324,25 @@ class SWAInferenceHandler(object):
         model_predictions = []
         for _ in tqdm.trange(self.num_bma_samples, desc="Performing Bayesian model averaging"):
             # TODO(1): Sample new parameters for self.network from the SWAG approximate posterior
-            raise NotImplementedError("Sample network parameters")
+            #raise NotImplementedError("Sample network parameters")
+            sampled_params = self.sample_swag_parameters()
+            for name, param in self.network.named_parameters():
+                param.data.copy_(sampled_params[name])
 
             # TODO(1): Perform inference for all samples in `loader` using current model sample,
-            #  and add the predictions to model_predictions
-            raise NotImplementedError("Perform inference using current model")
+            #  and add the predictions to model_predictions         
+            #raise NotImplementedError("Perform inference using current model")
+            all_probs = []
+            for batch_images, *_  in loader:  # ignore labels
+                logits = self.network(batch_images)
+                probs = torch.nn.functional.softmax(logits, dim=-1)
+                all_probs.append(probs)
+            
+            probs = torch.cat(all_probs, dim=0)
+            model_predictions.append(probs)
 
+            
+            
         assert len(model_predictions) == self.num_bma_samples
         assert all(
             isinstance(sample_predictions, torch.Tensor)
@@ -298,12 +352,14 @@ class SWAInferenceHandler(object):
         )
 
         # TODO(1): Average predictions from different model samples into bma_probabilities
-        raise NotImplementedError("Aggregate predictions from model samples")
-        bma_probabilities = ...
+        #raise NotImplementedError("Aggregate predictions from model samples")
+        bma_probabilities = torch.stack(model_predictions, dim=0).mean(dim=0)
 
         assert bma_probabilities.dim() == 2 and bma_probabilities.size(1) == 6  # N x C
         return bma_probabilities
-
+    
+    
+    #create new model with averaged weights
     def sample_parameters(self) -> None:
         """
         Sample a new network from the approximate SWAG posterior.
@@ -312,13 +368,15 @@ class SWAInferenceHandler(object):
         """
 
         # Instead of acting on a full vector of parameters, all operations can be done on per-layer parameters.
+        
+        print("now trying to create a new model")
         for name, param in self.network.named_parameters():
             # SWAG-diagonal part
             z_diag = torch.randn(param.size())
             # TODO(1): Sample parameter values for SWAG-diagonal
-            raise NotImplementedError("Sample parameter for SWAG-diagonal")
-            mean_weights = ...
-            std_weights = ...
+            #raise NotImplementedError("Sample parameter for SWAG-diagonal")
+            mean_weights = self.swag_mean[name]
+            std_weights = torch.sqrt(self.swag_sq_mean[name] - mean_weights ** 2)
             assert mean_weights.size() == param.size() and std_weights.size() == param.size()
 
             # Diagonal part
@@ -332,10 +390,15 @@ class SWAInferenceHandler(object):
 
             # Modify weight value in-place; directly changing self.network
             param.data = sampled_weight
-
+            
+            
+        print("now updating batchnorm stats")
         # TODO(1): Don't forget to update batch normalization statistics using self._update_batchnorm_statistics()
         #  in the appropriate place!
-        raise NotImplementedError("Update batch normalization statistics for newly sampled network")
+        self._update_batchnorm_statistics()
+        #raise NotImplementedError("Update batch normalization statistics for newly sampled network")
+    
+    
 
     def label_prediction(self, predicted_probabilities: torch.Tensor) -> torch.Tensor:
         """
@@ -394,6 +457,7 @@ class SWAInferenceHandler(object):
 
         # SWAG
         if self.inference_mode in (InferenceMode.SWAG_DIAGONAL, InferenceMode.SWAG_FULL):
+            print("using swag")
             self.fit_swag_model(loader)
 
     def fit_map_model(self, loader: torch.utils.data.DataLoader) -> None:
@@ -486,7 +550,7 @@ class SWAInferenceHandler(object):
         # Create a loader that we can deterministically iterate many times if necessary
         loader = torch.utils.data.DataLoader(
             torch.utils.data.TensorDataset(xs),
-            batch_size=32,
+            batch_size=32, # max 32 otherwhise SWAG loses its value
             shuffle=False,
             num_workers=0,
             drop_last=False,
